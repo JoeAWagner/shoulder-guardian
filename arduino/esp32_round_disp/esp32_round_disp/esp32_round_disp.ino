@@ -9,7 +9,12 @@
 //
 //  ── Onboard wiring (already on PCB) ──────────────────────────
 //    GC9A01 LCD — MOSI=7 SCK=6 DC=2 CS=10 RST=tied BL=3
-//    CST816S touch (unused here) — SDA=4 SCL=5 INT=0 RST=1
+//    CST816S touch — SDA=4 SCL=5 INT=0 RST=1
+//
+//  ── Screens (swipe left/right to cycle) ──────────────────────
+//    WEATHER  ←  RADAR (boot)  →  CLOCK
+//    Taps on the radar: top half = snooze, bottom half = arm/disarm.
+//    A new threat while armed jumps back to the radar.
 //
 //  ── External wiring — HLK-LD2450 radar (4-pin connector) ─────
 //    LD2450 VCC  → 3.3V or 5V depending on your wiring/source
@@ -144,6 +149,16 @@ const unsigned long IDLE_CLOCK_MS = 60000;    // 1 min empty → show clock
 const unsigned long IDLE_DIM_MS   = 300000;   // 5 min empty → dim backlight
 #define BL_FULL 200
 #define BL_DIM   30
+
+// ── Swipeable screens ────────────────────────────────────────
+// Ring order: WEATHER ← RADAR → CLOCK.  Swiping right steps forward
+// (radar → clock → weather → radar), swiping left steps back
+// (radar → weather → clock → radar).  Boots on the radar.
+enum Screen : uint8_t { SCR_RADAR = 0, SCR_CLOCK = 1, SCR_WEATHER = 2 };
+#define SCREEN_COUNT 3
+uint8_t curScreen = SCR_RADAR;
+int8_t  slideDir  = 0;                // set on swipe: next frame slides in from this side
+#define SWIPE_MIN_PX 45               // horizontal travel needed to count as a swipe
 
 // ── LD2450 frame ─────────────────────────────────────────────
 const int FRAME_LEN = 30;
@@ -370,14 +385,52 @@ void loop() {
   }
 }
 
-// ── Display dispatcher — radar normally, clock face when idle ─
+// ── Display dispatcher ───────────────────────────────────────
+// Renders the current screen into the sprite, then pushes it.  The radar
+// screen still falls back to the clock face when the room has been empty
+// for IDLE_CLOCK_MS.  After a swipe the new screen slides in over the old.
 void drawDisplay() {
   unsigned long now = millis();
-  bool idle = (now - lastPresenceMs) > IDLE_CLOCK_MS;
-  if (idle && activeCount == 0 && clkH >= 0) {
-    drawClock();
+  LovyanGFX *g = fb.getBuffer() ? (LovyanGFX *)&fb : (LovyanGFX *)&tft;
+
+  if (curScreen == SCR_CLOCK) {
+    drawClock(g);
+  } else if (curScreen == SCR_WEATHER) {
+    drawWeather(g);
+  } else if ((now - lastPresenceMs) > IDLE_CLOCK_MS && activeCount == 0 && clkH >= 0) {
+    drawClock(g);
   } else {
-    drawRadar();
+    drawRadar(g);
+  }
+  drawPageDots(g);
+
+  if (!fb.getBuffer()) { slideDir = 0; return; }
+  if (slideDir != 0) {
+    // Push the finished frame at shrinking offsets — the panel keeps the
+    // old screen's pixels wherever the sprite hasn't reached yet.
+    static const int16_t STEPS[] = { 160, 96, 48, 18 };
+    for (int16_t s : STEPS) fb.pushSprite(slideDir * s, 0);
+    slideDir = 0;
+  }
+  fb.pushSprite(0, 0);
+}
+
+// Step to the next/previous screen.  dir = +1 for a right swipe,
+// -1 for a left swipe.
+void changeScreen(int8_t dir) {
+  curScreen = (uint8_t)((curScreen + SCREEN_COUNT + dir) % SCREEN_COUNT);
+  slideDir  = (int8_t)-dir;           // right swipe → content enters from the left
+  drawDisplay();
+}
+
+// Three small dots along the bottom edge — which screen is showing.
+// Left-to-right order matches the swipe ring: weather, radar, clock.
+void drawPageDots(LovyanGFX *g) {
+  static const uint8_t ORDER[SCREEN_COUNT] = { SCR_WEATHER, SCR_RADAR, SCR_CLOCK };
+  for (int i = 0; i < SCREEN_COUNT; i++) {
+    int x = RADAR_CX + (i - 1) * 12;
+    if (ORDER[i] == curScreen) g->fillCircle(x, 234, 3, C_TEXT);
+    else                       g->drawCircle(x, 234, 2, dimColor(C_TEXT, 1, 2));
   }
 }
 
@@ -480,7 +533,11 @@ void parseFrame() {
 
   // Track when a threat (2+ targets) starts, for the pulse animation
   if (activeCount >= 2) {
-    if (threatSinceMs == 0) threatSinceMs = millis();
+    if (threatSinceMs == 0) {
+      threatSinceMs = millis();
+      // A new threat while armed always pulls the view back to the radar
+      if (enabled && snoozeRemainSec() == 0) curScreen = SCR_RADAR;
+    }
   } else {
     threatSinceMs = 0;
   }
@@ -647,13 +704,20 @@ void processCommand(const char* cmd) {
 
 // ── Touch — manual CST816S read via Wire ────────────────────
 // Register layout (CST816S):
-//   0x01: gesture id        (0x01 single tap, 0x02 long press, etc.)
+//   0x01: gesture id        (0x01 up, 0x02 down, 0x03 left, 0x04 right,
+//                            0x05 single tap, 0x0B double tap, 0x0C long press)
 //   0x02: number of points  (0 = no touch, 1+ = touched)
 //   0x03: x high (top 4 bits in lower nibble)
 //   0x04: x low
 //   0x05: y high (top 4 bits in lower nibble)
 //   0x06: y low
-bool readCST816S(uint16_t &x, uint16_t &y) {
+#define GEST_SWIPE_LEFT  0x03
+#define GEST_SWIPE_RIGHT 0x04
+
+// `gest` receives the gesture register on every INT-gated read —
+// including the finger-up report, which has no touch points.
+bool readCST816S(uint16_t &x, uint16_t &y, uint8_t &gest) {
+  gest = 0;
   // The CST816S pulls INT LOW only when there's a fresh touch event.
   // Reading I²C anytime else returns stale or noisy data → ghost taps.
   if (digitalRead(TOUCH_INT) != LOW) return false;
@@ -664,6 +728,7 @@ bool readCST816S(uint16_t &x, uint16_t &y) {
   if (Wire.requestFrom((uint8_t)CST816S_ADDR, (uint8_t)6) != 6) return false;
   uint8_t buf[6];
   for (int i = 0; i < 6; i++) buf[i] = Wire.read();
+  gest = buf[0];
   uint8_t points = buf[1];
   if (points == 0) return false;
   x = ((buf[2] & 0x0F) << 8) | buf[3];
@@ -679,21 +744,66 @@ bool readCST816S(uint16_t &x, uint16_t &y) {
 //   BOTTOM half (y ≥ 120) → toggle ARMED / DISARMED (the original behavior)
 // If the zones feel flipped for how your unit is mounted, swap the
 // comparison below (ty < 120 → ty >= 120).
+//
+// Swipes: a horizontal drag of SWIPE_MIN_PX or more on ANY screen moves
+// between radar / clock / weather.  A touch is only classified once the
+// finger lifts (no INT activity for TOUCH_END_MS), so a swipe that starts
+// on the radar never also fires a tap action.  Taps only act on the radar.
+#define TOUCH_END_MS 150
+
 void handleTouch(unsigned long now) {
-  static unsigned long lastPoll = 0;
-  static unsigned long lastTap  = 0;
-  static bool          wasDown  = false;
+  static unsigned long lastPoll  = 0;
+  static unsigned long lastTap   = 0;
+  static bool          touching  = false;
+  static unsigned long lastSeen  = 0;
+  static uint16_t      startX = 0, startY = 0, lastX = 0, lastY = 0;
+  static uint8_t       sessGest  = 0;   // swipe gesture the chip reported this touch
 
   if (now - lastPoll < 16) return;
   lastPoll = now;
 
   uint16_t tx = 0, ty = 0;
-  bool down = readCST816S(tx, ty);   // INT-pin gated → no ghost reads
+  uint8_t  gest = 0;
+  bool down = readCST816S(tx, ty, gest);   // INT-pin gated → no ghost reads
 
-  // Rising edge with 300 ms debounce.
-  if (down && !wasDown && (now - lastTap) > 300) {
+  if (down && !touching) {
+    touching = true;
+    sessGest = 0;
+    startX = tx; startY = ty;
+    lastPresenceMs = now;            // any touch wakes the display / undims
+  }
+  if (touching && (gest == GEST_SWIPE_LEFT || gest == GEST_SWIPE_RIGHT)) sessGest = gest;
+
+  if (down) {
+    lastX = tx; lastY = ty;
+    lastSeen = now;
+    return;
+  }
+  if (!touching || (now - lastSeen) < TOUCH_END_MS) return;
+
+  // ── Touch ended — swipe or tap? ──
+  touching = false;
+  int dx = (int)lastX - (int)startX;
+  int dy = (int)lastY - (int)startY;
+  int8_t swipe = 0;
+  if (abs(dx) >= SWIPE_MIN_PX && abs(dx) > abs(dy)) {
+    swipe = dx > 0 ? 1 : -1;
+  } else if (sessGest == GEST_SWIPE_RIGHT) {
+    swipe = 1;                       // too few samples to see the travel —
+  } else if (sessGest == GEST_SWIPE_LEFT) {
+    swipe = -1;                      // fall back to the chip's gesture engine
+  }
+  if (swipe != 0) {
+    Serial.printf("[touch] swipe %s  dx=%d\n", swipe > 0 ? "right" : "left", dx);
+    lastTap = now;                   // don't let a trailing bounce read as a tap
+    changeScreen(swipe);
+    return;
+  }
+  if (abs(dx) >= 15 || abs(dy) >= 15) return;  // vertical/short drag — ignore
+  if (curScreen != SCR_RADAR || (now - lastTap) <= 300) return;
+  tx = startX; ty = startY;
+  {
     lastTap = now;
-    lastPresenceMs = now;            // any tap wakes the display / undims
     hintUntilMs    = now + 1200;     // flash the zone labels so taps are discoverable
 
     if (ty < 120) {
@@ -716,9 +826,8 @@ void handleTouch(unsigned long now) {
                     tx, ty, enabled ? "ENABLED" : "DISABLED");
       Serial.println(enabled ? "OK:ENABLED" : "OK:DISABLED");
     }
-    drawRadar();
+    drawDisplay();
   }
-  wasDown = down;
 }
 
 void loadSettings() {
@@ -744,65 +853,74 @@ void loadSettings() {
 #define C_MOON    0xC618   // light grey
 #define C_FOG     0xBDF7   // pale grey
 
-static void iconSun(LovyanGFX *g, int cx, int cy) {
-  g->fillCircle(cx, cy, 5, C_SUN);
+// Icons are designed on a ~24 px grid and take a scale `s` (1 = the
+// small header icon, ~4 = the full-screen weather page).  `bg` is the
+// colour behind the icon — the moon's crescent "bite" is painted with it.
+#define IS(v) ((int)lroundf((v) * s))
+
+static void iconLine(LovyanGFX *g, int x0, int y0, int x1, int y1, float s, uint16_t col) {
+  if (s < 1.5f) g->drawLine(x0, y0, x1, y1, col);
+  else          g->drawWideLine(x0, y0, x1, y1, s * 0.55f, col);
+}
+
+static void iconSun(LovyanGFX *g, int cx, int cy, float s) {
+  g->fillCircle(cx, cy, IS(5), C_SUN);
   for (int i = 0; i < 8; i++) {
     float a = i * 3.14159f / 4.0f;
-    int x1 = cx + (int)(8 * cosf(a));
-    int y1 = cy + (int)(8 * sinf(a));
-    int x2 = cx + (int)(11 * cosf(a));
-    int y2 = cy + (int)(11 * sinf(a));
-    g->drawLine(x1, y1, x2, y2, C_SUN);
+    iconLine(g, cx + IS(8 * cosf(a)),  cy + IS(8 * sinf(a)),
+                cx + IS(11 * cosf(a)), cy + IS(11 * sinf(a)), s, C_SUN);
   }
 }
 
-static void iconCloud(LovyanGFX *g, int cx, int cy, uint16_t col) {
+static void iconCloud(LovyanGFX *g, int cx, int cy, uint16_t col, float s) {
   // 3 overlapping fillCircles forming a cloud, plus base rect
-  g->fillCircle(cx - 5, cy + 2, 5, col);
-  g->fillCircle(cx + 5, cy + 2, 5, col);
-  g->fillCircle(cx,     cy - 2, 6, col);
-  g->fillRect(cx - 9, cy + 2, 18, 5, col);
+  g->fillCircle(cx - IS(5), cy + IS(2), IS(5), col);
+  g->fillCircle(cx + IS(5), cy + IS(2), IS(5), col);
+  g->fillCircle(cx,         cy - IS(2), IS(6), col);
+  g->fillRect(cx - IS(9), cy + IS(2), IS(18), IS(5), col);
 }
 
-static void iconMoon(LovyanGFX *g, int cx, int cy) {
-  g->fillCircle(cx, cy, 8, C_MOON);
-  g->fillCircle(cx + 4, cy - 2, 7, C_BG);  // bite to make crescent
+static void iconMoon(LovyanGFX *g, int cx, int cy, float s, uint16_t bg) {
+  g->fillCircle(cx, cy, IS(8), C_MOON);
+  g->fillCircle(cx + IS(4), cy - IS(2), IS(7), bg);  // bite to make crescent
 }
 
-static void drawWeatherIcon(LovyanGFX *g, int cx, int cy, uint8_t code) {
+static void drawWeatherIcon(LovyanGFX *g, int cx, int cy, uint8_t code,
+                            float s, uint16_t bg) {
   switch (code) {
-    case 0: iconSun(g, cx, cy); break;
+    case 0: iconSun(g, cx, cy, s); break;
     case 1: // partly cloudy: small sun + cloud
-      iconSun(g, cx - 4, cy - 4);
-      iconCloud(g, cx + 3, cy + 3, C_CLOUD);
+      iconSun(g, cx - IS(4), cy - IS(4), s);
+      iconCloud(g, cx + IS(3), cy + IS(3), C_CLOUD, s);
       break;
-    case 2: iconCloud(g, cx, cy, C_CLOUD); break;
+    case 2: iconCloud(g, cx, cy, C_CLOUD, s); break;
     case 3: // rain
-      iconCloud(g, cx, cy - 2, C_CLOUD);
+      iconCloud(g, cx, cy - IS(2), C_CLOUD, s);
       for (int i = 0; i < 3; i++)
-        g->drawLine(cx - 6 + i * 6, cy + 6, cx - 8 + i * 6, cy + 11, C_RAIN);
+        iconLine(g, cx + IS(-6 + i * 6), cy + IS(6), cx + IS(-8 + i * 6), cy + IS(11), s, C_RAIN);
       break;
     case 4: // snow
-      iconCloud(g, cx, cy - 2, C_CLOUD);
+      iconCloud(g, cx, cy - IS(2), C_CLOUD, s);
       for (int i = 0; i < 3; i++)
-        g->fillCircle(cx - 6 + i * 6, cy + 9, 1, C_SNOW);
+        g->fillCircle(cx + IS(-6 + i * 6), cy + IS(9), max(1, IS(1.2f)), C_SNOW);
       break;
     case 5: // thunder
-      iconCloud(g, cx, cy - 2, C_CLOUD);
-      g->fillTriangle(cx - 1, cy + 5, cx + 3, cy + 5, cx - 2, cy + 10, C_BOLT);
-      g->fillTriangle(cx - 2, cy + 10, cx + 4, cy + 10, cx + 1, cy + 13, C_BOLT);
+      iconCloud(g, cx, cy - IS(2), C_CLOUD, s);
+      g->fillTriangle(cx - IS(1), cy + IS(5), cx + IS(3), cy + IS(5), cx - IS(2), cy + IS(10), C_BOLT);
+      g->fillTriangle(cx - IS(2), cy + IS(10), cx + IS(4), cy + IS(10), cx + IS(1), cy + IS(13), C_BOLT);
       break;
     case 6: // fog
       for (int i = 0; i < 4; i++)
-        g->drawFastHLine(cx - 9 + (i & 1) * 2, cy - 6 + i * 4, 16, C_FOG);
+        g->fillRect(cx + IS(-9 + (i & 1) * 2), cy + IS(-6 + i * 4), IS(16), max(1, IS(1.4f)), C_FOG);
       break;
-    case 7: iconMoon(g, cx, cy); break;
+    case 7: iconMoon(g, cx, cy, s, bg); break;
     case 8: // cloudy night
-      iconMoon(g, cx - 4, cy - 4);
-      iconCloud(g, cx + 3, cy + 3, C_CLOUD);
+      iconMoon(g, cx - IS(4), cy - IS(4), s, bg);
+      iconCloud(g, cx + IS(3), cy + IS(3), C_CLOUD, s);
       break;
   }
 }
+#undef IS
 
 // ── Radar drawing (full-frame to sprite, then push) ──────────
 void mmToPx(int16_t xMm, int16_t yMm, int16_t &px, int16_t &py) {
@@ -842,8 +960,7 @@ void uiWeatherTemp(LovyanGFX *g, int rightX, int cy) {
   g->setTextDatum(textdatum_t::top_left);
 }
 
-void drawRadar() {
-  LovyanGFX *g = fb.getBuffer() ? (LovyanGFX *)&fb : (LovyanGFX *)&tft;
+void drawRadar(LovyanGFX *g) {
   g->fillScreen(C_BG);
 
   // Four themes — green (disarmed), amber (snoozed), red (threat),
@@ -947,7 +1064,7 @@ void drawRadar() {
   // Only drawn once the Electron app pushes a `SET WEATHER` command.
   // The degree symbol is drawn as a small circle (the font has no °).
   if (weatherSet) {
-    drawWeatherIcon(g, 30, 82, weatherCode);
+    drawWeatherIcon(g, 30, 82, weatherCode, 1.0f, C_BG);
     uiWeatherTemp(g, 222, 82);
   }
 
@@ -984,19 +1101,11 @@ void drawRadar() {
     const char *botHint = "TAP: ARM/DISARM";
     g->setCursor(RADAR_CX - (int)strlen(botHint) * 3, 130);
     g->print(botHint);
+    const char *swipeHint = "< SWIPE: WEATHER / CLOCK >";
+    g->setCursor(RADAR_CX - (int)strlen(swipeHint) * 3, 146);
+    g->print(swipeHint);
   }
-
-  if (fb.getBuffer()) fb.pushSprite(0, 0);
 }
-
-// Clock-face font — swap this for a different look. All are LovyanGFX
-// built-ins, sized larger than the old plain size-5 default:
-//   &fonts::Font7                 7-segment digital, 48px  (default)
-//   &fonts::Font8                 huge 7-segment, 75px (may be wide for HH:MM)
-//   &fonts::Font6                 rounded LCD numerals, 48px
-//   &fonts::Orbitron_Light_32     futuristic sci-fi, 32px
-//   &fonts::FreeSansBold24pt7b    clean modern sans
-#define CLOCK_FONT (&fonts::Font7)
 
 // ── Boot splash — Argus "radar eye" emblem ───────────────────
 // All vector primitives; cyan armed-theme.  `progress` 0..1 fills the
@@ -1065,66 +1174,217 @@ void drawSplash(float progress) {
   if (fb.getBuffer()) fb.pushSprite(0, 0);
 }
 
-// ── Idle clock face ───────────────────────────────────────────
-// Shown after IDLE_CLOCK_MS with no targets (and once the app has
-// synced the time).  Any radar target or screen tap returns to radar
-// instantly via drawDisplay()'s idle check.
-void drawClock() {
-  LovyanGFX *g = fb.getBuffer() ? (LovyanGFX *)&fb : (LovyanGFX *)&tft;
-  g->fillScreen(C_BG);
+// ── Full-screen digital clock ────────────────────────────────
+// Its own swipe screen, and also the idle face the radar falls back to
+// after IDLE_CLOCK_MS with nobody around.  Big 7-segment digits with
+// faint "unlit" segments behind them like a real LCD, a blinking colon,
+// and a ring of minute ticks that fills as the hour goes by.
+#define CLK_COL     C_BLUE_SENSOR      // lit segments
+#define SEG_W       36                 // digit cell width
+#define SEG_H       76                 // digit cell height
+#define SEG_T       8                  // segment thickness
+#define SEG_GAP     2                  // gap between neighbouring segments
+#define SEG_SPACE   7                  // space between digits
+#define COLON_SPACE 20                 // width given to the colon
 
-  int h, m;
-  currentTime(h, m);
-  bool pm  = h >= 12;
-  int  h12 = h % 12; if (h12 == 0) h12 = 12;
+// Segment bits: a=top b=upper-right c=lower-right d=bottom e=lower-left
+// f=upper-left g=middle
+static const uint8_t SEG_MASK[10] = {
+  0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F
+};
 
-  // If the app hasn't synced the clock in >2 h the time is drifting on
-  // millis() alone — gray it out so a stale reading isn't trusted.
-  bool stale = (millis() - clkSyncMs) > CLK_STALE_MS;
-  uint16_t timeCol = stale ? dimColor(C_TEXT, 1, 3) : C_TEXT;
+// One 7-segment digit with its top-left at (x,y).  digit < 0 draws only
+// the unlit ghost segments.
+static void drawSegDigit(LovyanGFX *g, int x, int y, int digit,
+                         uint16_t on, uint16_t off) {
+  const int T = SEG_T, W = SEG_W, H = SEG_H, G = SEG_GAP, R = SEG_T / 2;
+  const int mid  = y + H / 2;
+  const int hLen = W - T - 2 * G;                    // horizontal bar length
+  const int vTop = (mid - T / 2) - (y + T / 2) - 2 * G;   // vertical bar length
+  uint8_t m = digit >= 0 ? SEG_MASK[digit % 10] : 0;
+  struct { int x, y, w, h; } seg[7] = {
+    { x + T / 2 + G, y,              hLen, T },      // a
+    { x + W - T,     y + T / 2 + G,  T, vTop },      // b
+    { x + W - T,     mid + G,        T, vTop },      // c
+    { x + T / 2 + G, y + H - T,      hLen, T },      // d
+    { x,             mid + G,        T, vTop },      // e
+    { x,             y + T / 2 + G,  T, vTop },      // f
+    { x + T / 2 + G, mid - T / 2,    hLen, T },      // g
+  };
+  for (int i = 0; i < 7; i++)
+    g->fillRoundRect(seg[i].x, seg[i].y, seg[i].w, seg[i].h, R,
+                     (m & (1 << i)) ? on : off);
+}
 
-  // Big HH:MM — large built-in font, auto-centred via datum so any
-  // font choice lands centred without manual pixel math.
-  char buf[8];
-  snprintf(buf, sizeof(buf), "%d:%02d", h12, m);
-  g->setTextColor(timeCol);
-  g->setFont(CLOCK_FONT);
-  g->setTextSize(1);
-  g->setTextDatum(textdatum_t::middle_center);
-  g->drawString(buf, RADAR_CX, 84);
-  // Restore default font + datum for the rest of the face (the sections
-  // below use setCursor + setTextSize against the 6×8 default font).
-  g->setFont(&fonts::Font0);
-  g->setTextDatum(textdatum_t::top_left);
-
-  // AM/PM below the time
-  uiText(g, pm ? "PM" : "AM", RADAR_CX, 126, C_TEXT);
-
-  // Date line — "Thu Jun 12" — when the app has sent date fields
-  if (clkMo >= 1) {
-    static const char *DOW[] = {"Sun","Mon","Tue","Wed","Thu","Fri","Sat"};
-    static const char *MON[] = {"Jan","Feb","Mar","Apr","May","Jun",
-                                "Jul","Aug","Sep","Oct","Nov","Dec"};
-    char dateBuf[16];
-    snprintf(dateBuf, sizeof(dateBuf), "%s %s %d",
-             DOW[clkDow % 7], MON[(clkMo - 1) % 12], clkDay);
-    uiText(g, dateBuf, RADAR_CX, 150, dimColor(C_TEXT, 2, 3));
-  }
-
-  // Weather — icon left of centre, temp right of centre
-  if (weatherSet) {
-    drawWeatherIcon(g, RADAR_CX - 44, 174, weatherCode);
-    uiWeatherTemp(g, RADAR_CX + 56, 174);
-  }
-
-  // Small status hint at the top — colour matches the armed state
+// Status line (ARMED / SNOOZE m:ss / DISARMED) in the theme colour —
+// shared by the clock and weather screens.
+static void drawModeLine(LovyanGFX *g, int y) {
   uint16_t snoozeLeft = snoozeRemainSec();
   char modeBuf[20];
   uint16_t modeCol;
   if (!enabled)            { snprintf(modeBuf, sizeof(modeBuf), "DISARMED"); modeCol = C_GREEN_ARC; }
   else if (snoozeLeft > 0) { snprintf(modeBuf, sizeof(modeBuf), "SNOOZE %u:%02u", snoozeLeft / 60, snoozeLeft % 60); modeCol = C_AMB_ARC; }
+  else if (activeCount >= 2) { snprintf(modeBuf, sizeof(modeBuf), "THREAT"); modeCol = C_RED_ARC; }
   else                     { snprintf(modeBuf, sizeof(modeBuf), "ARMED"); modeCol = C_BLUE_ARC; }
-  uiText(g, modeBuf, RADAR_CX, 40, modeCol);
+  uiText(g, modeBuf, RADAR_CX, y, modeCol);
+}
 
-  if (fb.getBuffer()) fb.pushSprite(0, 0);
+// uiText, shrunk if needed so it fits within maxW pixels.
+static void uiTextFit(LovyanGFX *g, const char *s, int x, int y, uint16_t col, int maxW) {
+  g->setFont(UI_FONTS[uiFontIdx]);
+  float sc = uiScale();
+  g->setTextSize(sc);
+  int w = g->textWidth(s);
+  if (w > maxW) sc = sc * maxW / w;
+  g->setTextSize(sc);
+  g->setTextColor(col);
+  g->setTextDatum(textdatum_t::middle_center);
+  g->drawString(s, x, y);
+  g->setFont(&fonts::Font0);
+  g->setTextSize(1);
+  g->setTextDatum(textdatum_t::top_left);
+}
+
+void drawClock(LovyanGFX *g) {
+  g->fillScreen(C_BG);
+  bool synced = clkH >= 0;
+  int h = 0, m = 0;
+  if (synced) currentTime(h, m);
+  bool pm  = h >= 12;
+  int  h12 = h % 12; if (h12 == 0) h12 = 12;
+
+  // If the app hasn't synced the clock in >2 h the time is drifting on
+  // millis() alone — gray it out so a stale reading isn't trusted.
+  bool stale = synced && (millis() - clkSyncMs) > CLK_STALE_MS;
+  uint16_t onCol  = stale ? dimColor(C_TEXT, 1, 2) : CLK_COL;
+  uint16_t offCol = dimColor(onCol, 1, 9);
+
+  // Minute ring — 60 ticks, lit up to the current minute
+  for (int i = 0; i < 60; i++) {
+    float a  = (i * 6 - 90) * 3.14159f / 180.0f;
+    int   r0 = (i % 5 == 0) ? 102 : 105;
+    uint16_t c = (synced && i <= m) ? dimColor(onCol, 2, 3) : dimColor(C_TEXT, 1, 6);
+    g->drawLine(RADAR_CX + (int)(r0 * cosf(a)),  120 + (int)(r0 * sinf(a)),
+                RADAR_CX + (int)(110 * cosf(a)), 120 + (int)(110 * sinf(a)), c);
+  }
+
+  // Digits — hour without a leading zero, centred as a group
+  int  digits[4] = { h12 / 10, h12 % 10, m / 10, m % 10 };
+  bool showFirst = !synced || h12 >= 10;
+  int  totalW = (showFirst ? 4 : 3) * SEG_W + (showFirst ? 2 : 1) * SEG_SPACE + COLON_SPACE;
+  int  x = RADAR_CX - totalW / 2;
+  const int y = 74;
+  for (int i = 0; i < 4; i++) {
+    if (i == 0 && !showFirst) continue;
+    drawSegDigit(g, x, y, synced ? digits[i] : -1, onCol, offCol);
+    x += SEG_W;
+    if (i == 1) {
+      // Colon — blinks once a second while the clock is live
+      bool lit = synced && !stale && ((millis() / 500) % 2 == 0);
+      uint16_t cc = lit ? onCol : offCol;
+      int cx = x + COLON_SPACE / 2;
+      g->fillCircle(cx, y + SEG_H / 3,     SEG_T / 2 + 1, cc);
+      g->fillCircle(cx, y + SEG_H * 2 / 3, SEG_T / 2 + 1, cc);
+      x += COLON_SPACE;
+    } else if (i < 3) {
+      x += SEG_SPACE;
+    }
+  }
+
+  drawModeLine(g, 44);
+
+  if (!synced) {
+    uiTextFit(g, "Waiting for app", RADAR_CX, 178, dimColor(C_TEXT, 2, 3), 150);
+    return;
+  }
+
+  // "PM · Fri Dec 4" under the digits
+  char line[24];
+  if (clkMo >= 1) {
+    static const char *DOW[] = {"Sun","Mon","Tue","Wed","Thu","Fri","Sat"};
+    static const char *MON[] = {"Jan","Feb","Mar","Apr","May","Jun",
+                                "Jul","Aug","Sep","Oct","Nov","Dec"};
+    snprintf(line, sizeof(line), "%s  %s %s %d", pm ? "PM" : "AM",
+             DOW[clkDow % 7], MON[(clkMo - 1) % 12], clkDay);
+  } else {
+    snprintf(line, sizeof(line), "%s", pm ? "PM" : "AM");
+  }
+  uiTextFit(g, line, RADAR_CX, 178, dimColor(C_TEXT, 3, 4), 160);
+}
+
+// ── Full-screen weather ──────────────────────────────────────
+static const char *weatherName(uint8_t code) {
+  static const char *N[] = { "Sunny", "Partly Cloudy", "Cloudy", "Rain", "Snow",
+                             "Thunderstorms", "Fog", "Clear", "Partly Cloudy" };
+  return code <= 8 ? N[code] : "";
+}
+
+// Sky tint per condition (top of screen; fades to black at the bottom)
+static void weatherSky(uint8_t code, uint8_t &r, uint8_t &gg, uint8_t &b) {
+  static const uint8_t SKY[9][3] = {
+    { 96, 56,  0 },   // sunny — warm amber
+    { 36, 52, 88 },   // partly cloudy
+    { 44, 50, 62 },   // cloudy
+    { 10, 32, 74 },   // rain
+    { 60, 72, 96 },   // snow
+    { 44, 20, 76 },   // thunder
+    { 52, 52, 52 },   // fog
+    {  6, 12, 56 },   // clear night
+    { 22, 28, 56 },   // cloudy night
+  };
+  const uint8_t *c = SKY[code <= 8 ? code : 2];
+  r = c[0]; gg = c[1]; b = c[2];
+}
+
+void drawWeather(LovyanGFX *g) {
+  // Vertical gradient background
+  uint8_t sr, sg, sb;
+  weatherSky(weatherSet ? weatherCode : 2, sr, sg, sb);
+  if (!weatherSet) { sr /= 3; sg /= 3; sb /= 3; }
+  auto skyAt = [&](int y) -> uint16_t {
+    int k = 240 - y;                                  // 240 at top → 0 at bottom
+    return g->color565(sr * k / 240, sg * k / 240, sb * k / 240);
+  };
+  for (int y = 0; y < SCREEN_H; y++) g->drawFastHLine(0, y, SCREEN_W, skyAt(y));
+
+  // Small time + date at the top when the clock is synced
+  if (clkH >= 0) {
+    int h, m; currentTime(h, m);
+    int h12 = h % 12; if (h12 == 0) h12 = 12;
+    char tbuf[12];
+    snprintf(tbuf, sizeof(tbuf), "%d:%02d %s", h12, m, h >= 12 ? "PM" : "AM");
+    uiTextFit(g, tbuf, RADAR_CX, 36, dimColor(C_TEXT, 3, 4), 120);
+  }
+
+  if (!weatherSet) {
+    drawWeatherIcon(g, RADAR_CX, 100, 2, 3.2f, skyAt(100));
+    uiTextFit(g, "No weather yet", RADAR_CX, 168, C_TEXT, 170);
+    uiTextFit(g, "Waiting for app", RADAR_CX, 196, dimColor(C_TEXT, 2, 3), 150);
+    return;
+  }
+
+  const int iconY = 94;
+  drawWeatherIcon(g, RADAR_CX, iconY, weatherCode, 3.6f, skyAt(iconY));
+
+  // Big temperature — number, drawn degree ring, unit
+  g->setFont(&fonts::FreeSansBold24pt7b);
+  g->setTextSize(1.2f);
+  g->setTextColor(0xFFFF);
+  g->setTextDatum(textdatum_t::middle_left);
+  char ub[2] = { weatherUnit, 0 };
+  int numW  = g->textWidth(weatherTempStr);
+  int unitW = g->textWidth(ub);
+  const int ringGap = 16;
+  int sx = RADAR_CX - (numW + ringGap + unitW) / 2;
+  const int ty = 164;
+  g->drawString(weatherTempStr, sx, ty);
+  int rx = sx + numW + ringGap / 2, ry = ty - g->fontHeight() / 3;
+  g->fillCircle(rx, ry, 6, 0xFFFF);
+  g->fillCircle(rx, ry, 3, skyAt(ry));
+  g->drawString(ub, sx + numW + ringGap, ty);
+  g->setFont(&fonts::Font0);
+  g->setTextSize(1);
+  g->setTextDatum(textdatum_t::top_left);
+
+  uiTextFit(g, weatherName(weatherCode), RADAR_CX, 204, dimColor(C_TEXT, 3, 4), 160);
 }
