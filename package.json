@@ -1,14 +1,14 @@
 {
   "name": "shoulder-guardian",
-  "version": "1.6.7",
+  "version": "1.6.8",
   "description": "Project Argus — mmWave presence detection for screen security",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
     "rebuild": "electron-rebuild -f -w serialport",
     "make-icon": "node scripts/make-icon.js",
-    "build-win": "npm run make-icon && electron-builder --win",
-    "build-mac": "npm run make-icon && electron-builder --mac",
+    "build-win": "npm run make-icon && electron-builder --win --publish never",
+    "build-mac": "npm run make-icon && electron-builder --mac --publish never -c.npmRebuild=false",
     "release": "node scripts/release.js",
     "release:dry": "node scripts/release.js --dry-run"
   },
@@ -59,9 +59,24 @@
     "mac": {
       "category": "public.app-category.utilities",
       "icon": "build/icon.png",
+      "artifactName": "Project-Argus-${version}-${arch}.${ext}",
+      "hardenedRuntime": true,
+      "gatekeeperAssess": false,
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist",
+      "extendInfo": {
+        "NSAppleEventsUsageDescription": "Project Argus hides your windows or locks the screen when someone approaches."
+      },
       "target": [
         {
           "target": "dmg",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        },
+        {
+          "target": "zip",
           "arch": [
             "x64",
             "arm64"

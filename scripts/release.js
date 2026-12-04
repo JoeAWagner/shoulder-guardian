@@ -10,6 +10,10 @@
  * Requirements:
  *   - gh CLI installed and authenticated  (winget install GitHub.cli → gh auth login)
  *   - git remote "origin" pointing to GitHub repo
+ *
+ * Windows and Mac builds share one release: run this on the first machine to
+ * create it, then pull and run it on the other with the same version.  The
+ * second run sees the tag and adds its files instead of creating a release.
  */
 
 'use strict';
@@ -85,6 +89,17 @@ if (!dryRun) {
 // Check for uncommitted changes
 step('Checking git status');
 const dirty = runCapture('git status --porcelain');
+if (!dryRun) run('git fetch --tags origin');
+const tagExists = runCapture(`git tag -l ${TAG}`) === TAG;
+// The tag may only be reused to add this platform's build of the same code
+const addToRelease = tagExists && !dirty &&
+  runCapture(`git rev-parse ${TAG}^{commit}`) === runCapture('git rev-parse HEAD');
+if (tagExists && !addToRelease && !dryRun) {
+  console.error(`\n✖ Tag ${TAG} already exists for different code.`);
+  console.error('  New release: bump the version in package.json.');
+  console.error(`  Adding this platform's files: git checkout ${TAG}, with no local changes.`);
+  process.exit(1);
+}
 if (dirty) {
   console.log('  Uncommitted changes detected — creating release commit...');
   if (!dryRun) {
@@ -97,16 +112,11 @@ if (dirty) {
   console.log('  Working tree clean.');
 }
 
-// Check tag doesn't already exist
-const existingTag = runCapture(`git tag -l ${TAG}`);
-if (existingTag === TAG) {
-  console.error(`\n✖ Tag ${TAG} already exists. Bump version in package.json and try again.`);
-  process.exit(1);
-}
-
 // ── Tag ───────────────────────────────────────────────────────
 step(`Tagging ${TAG}`);
-if (!dryRun) {
+if (addToRelease) {
+  console.log(`  ${TAG} already points at this commit — adding to its release.`);
+} else if (!dryRun) {
   run(`git tag ${TAG}`);
   run('git push origin main');
   run(`git push origin ${TAG}`);
@@ -124,7 +134,7 @@ run(buildCmd);
 // ── Find build artifacts ──────────────────────────────────────
 step('Finding build artifacts');
 const distDir = path.join(ROOT, 'dist');
-const exts    = platform === 'darwin' ? ['.dmg'] : ['.exe'];
+const exts    = platform === 'darwin' ? ['.dmg', '.zip'] : ['.exe'];   // Mac updates install from the .zip
 const files   = fs.readdirSync(distDir)
   .filter(f => exts.some(e => f.endsWith(e)) && !f.startsWith('.') && f.includes(VERSION))
   .map(f => path.join(distDir, f));
@@ -143,10 +153,11 @@ files.push(...blockmaps);
 // Also upload latest.yml — required by electron-updater to detect new releases
 const ymlName = platform === 'darwin' ? 'latest-mac.yml' : 'latest.yml';
 const ymlPath = path.join(distDir, ymlName);
-if (fs.existsSync(ymlPath)) {
+if (fs.existsSync(ymlPath) && fs.readFileSync(ymlPath, 'utf8').includes(`version: ${VERSION}\n`)) {
   files.push(ymlPath);
 } else {
-  console.warn(`  ⚠ ${ymlName} not found — auto-update checking will not work`);
+  console.error(`✖ dist/${ymlName} is missing or not for ${VERSION} — auto-update would break.`);
+  process.exit(1);
 }
 
 files.forEach(f => console.log(`  Found: ${path.basename(f)}`));
@@ -162,7 +173,10 @@ const notes = cliNotes ||
 step('Publishing GitHub Release');
 if (!dryRun) {
   const fileArgs = files.map(f => `"${f}"`).join(' ');
-  run(`gh release create ${TAG} ${fileArgs} --title "${NAME} ${TAG}" --notes "${notes.replace(/"/g, '\\"')}"`);
+  if (addToRelease && runCapture(`gh release view ${TAG} --json tagName -q .tagName`) === TAG)
+    run(`gh release upload ${TAG} ${fileArgs}`);
+  else
+    run(`gh release create ${TAG} ${fileArgs} --title "${NAME} ${TAG}" --notes "${notes.replace(/"/g, '\\"')}"`);
   console.log(`\n✔ Release published: https://github.com/${runCapture('gh repo view --json nameWithOwner -q .nameWithOwner')}/releases/tag/${TAG}`);
 } else {
   console.log(`  [dry-run] would publish release ${TAG} with ${files.length} artifact(s)`);
