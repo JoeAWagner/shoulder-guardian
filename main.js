@@ -1,7 +1,7 @@
 const { app, BrowserWindow, ipcMain, Tray, Menu, nativeImage, shell, Notification } = require('electron');
 const path   = require('path');
 const fs     = require('fs');
-const { exec } = require('child_process');
+const { exec, execFile } = require('child_process');
 const { SerialPort } = require('serialport');
 const { ReadlineParser } = require('@serialport/parser-readline');
 const { autoUpdater } = require('electron-updater');
@@ -156,6 +156,13 @@ function addEvent(type, detail) {
 }
 
 // ── Auto-updater ──────────────────────────────────────────────
+// Installing closes the window first.  Without isQuitting the close handler
+// would just hide it to the tray and the update would never be installed.
+function installUpdate() {
+  app.isQuitting = true;
+  autoUpdater.quitAndInstall();
+}
+
 function initUpdater() {
   if (!app.isPackaged) return;   // skip in dev / npm start
 
@@ -206,6 +213,13 @@ function initUpdater() {
   });
 
   autoUpdater.on('error', (err) => {
+    // The newest release has no build for this platform (Windows and Mac are
+    // built on separate machines) — nothing to install, so not a failure.
+    if (err.code === 'ERR_UPDATER_CHANNEL_FILE_NOT_FOUND') {
+      sendLog(`[${ts()}] No update available for this platform yet`);
+      sendStatus({ type: 'none' });
+      return;
+    }
     const msg = `[${ts()}] Update error: ${err.message}`;
     sendLog(msg);
     sendStatus({ type: 'error', message: err.message });
@@ -318,7 +332,7 @@ function rebuildTrayMenu() {
   const updateItems = updateReady
     ? [
         { type: 'separator' },
-        { label: '⬆ Restart to Install Update', click: () => autoUpdater.quitAndInstall() },
+        { label: '⬆ Restart to Install Update', click: () => installUpdate() },
       ]
     : app.isPackaged
       ? [
@@ -420,7 +434,7 @@ ipcMain.handle('set-mini-mode', (_, mini) => {
 ipcMain.handle('check-for-update', () => {
   if (app.isPackaged) autoUpdater.checkForUpdates().catch(() => {});
 });
-ipcMain.handle('install-update', () => autoUpdater.quitAndInstall());
+ipcMain.handle('install-update', () => installUpdate());
 ipcMain.handle('window-minimize', () => mainWindow.minimize());
 ipcMain.handle('window-close', () => {
   if (closeToTray) {
@@ -521,22 +535,24 @@ function handleSerialLine(line) {
       if (now - lastTriggerTime >= cooldownMs) {
         lastTriggerTime = now;
         threatFrames    = 0;
-        if (triggerAction === 'lock') lockScreen(); else minimizeAll();
+        const action = triggerAction;
+        const locking = action === 'lock' ? lockScreen() : null;
+        if (!locking) minimizeAll();
         const trigMsg = `[${ts()}] TRIGGERED — ${status.count} targets detected`;
-        addEvent('trigger', { count: status.count, targets: status.targets, action: triggerAction });
+        addEvent('trigger', { count: status.count, targets: status.targets, action });
         mainWindow.webContents.send('triggered', status.targets);
         mainWindow.webContents.send('log', trigMsg);
         logToFile(trigMsg);
         flashTrayRed();
         // Toast — explains the sudden desktop/lock so the user knows
         // it was Project Argus and not a glitch.
-        if (Notification.isSupported()) {
-          new Notification({
-            title: 'Project Argus',
-            body: `${status.count} people detected — ${triggerAction === 'lock' ? 'screen locked' : 'desktop hidden'}`,
-            silent: false,
-          }).show();
-        }
+        const people = status.count;
+        Promise.resolve(locking).then((locked) => {
+          if (locking) uiLog(locked ? 'Screen locked' : 'COULD NOT LOCK THE SCREEN — see the log file');
+          if (!Notification.isSupported()) return;
+          const did = !locking ? 'desktop hidden' : locked ? 'screen locked' : 'COULD NOT LOCK the screen';
+          new Notification({ title: 'Project Argus', body: `${people} people detected — ${did}`, silent: false }).show();
+        });
       }
     }
   } else {
@@ -550,12 +566,13 @@ function handleSerialLine(line) {
       const elapsed = Date.now() - emptyStart;
       if (!lockFired && elapsed >= lockDelayMs) {
         lockFired = true;
-        lockScreen();
-        const lockMsg = `[${ts()}] Screen locked — no presence for ${Math.round(elapsed/1000)}s`;
-        addEvent('lock', { reason: 'empty', delaySec: Math.round(elapsed / 1000) });
-        mainWindow.webContents.send('locked');
-        mainWindow.webContents.send('log', lockMsg);
-        logToFile(lockMsg);
+        const emptySec = Math.round(elapsed / 1000);
+        lockScreen().then((locked) => {
+          if (!locked) { uiLog(`COULD NOT LOCK THE SCREEN after ${emptySec}s with nobody present`); return; }
+          addEvent('lock', { reason: 'empty', delaySec: emptySec });
+          mainWindow.webContents.send('locked');
+          uiLog(`Screen locked — no presence for ${emptySec}s`);
+        });
       }
     } else {
       emptyStart = null;
@@ -732,14 +749,47 @@ function minimizeAll() {
   }
 }
 
-function lockScreen() {
-  if (process.platform === 'darwin') {
-    exec('/System/Library/CoreServices/Menu\\ Extras/User.menu/Contents/Resources/CGSession -suspend', (err) => {
-      if (err) exec(`osascript -e 'tell application "System Events" to keystroke "q" using {command down, control down}'`);
-    });
-  } else if (process.platform === 'win32') {
-    exec('rundll32.exe user32.dll,LockWorkStation');
+// Runs a command; resolves to its stdout, or null (and logs why) if it failed
+function runTool(cmd, args) {
+  return new Promise((resolve) => execFile(cmd, args, { timeout: 5000 }, (err, stdout, stderr) => {
+    if (err) logToFile(`[${ts()}] ${path.basename(cmd)} failed: ${(stderr || err.message).trim()}`);
+    resolve(err ? null : stdout);
+  }));
+}
+
+async function macScreenLocked() {
+  for (let i = 0; i < 8; i++) {                      // locking takes a moment to register
+    const out = await runTool('/usr/sbin/ioreg', ['-n', 'Root', '-d1']);
+    if (out && /"IOConsoleLocked" = Yes/.test(out)) return true;
+    await new Promise((r) => setTimeout(r, 250));
   }
+  return false;
+}
+
+// Locks the screen.  Resolves to true only if it really locked.
+async function lockScreen() {
+  if (process.platform === 'darwin') {
+    // The system's own "lock now" call — needs no Accessibility or Automation
+    // permission, unlike simulating the keyboard shortcut.
+    await runTool('/usr/bin/osascript', ['-l', 'JavaScript', '-e',
+      "ObjC.import('Foundation');" +
+      "$.NSBundle.bundleWithPath('/System/Library/PrivateFrameworks/login.framework').load;" +
+      "ObjC.bindFunction('SACLockScreenImmediate', ['int', []]);" +
+      "$.SACLockScreenImmediate()"]);
+    if (await macScreenLocked()) return true;
+
+    // Fallback: ⌃⌘Q (needs Accessibility + Automation permission)
+    await runTool('/usr/bin/osascript', ['-e',
+      'tell application "System Events" to keystroke "q" using {command down, control down}']);
+    if (await macScreenLocked()) return true;
+
+    // Last resort: at least turn the displays off
+    await runTool('/usr/bin/pmset', ['displaysleepnow']);
+    return false;
+  }
+  if (process.platform === 'win32')
+    return (await runTool('rundll32.exe', ['user32.dll,LockWorkStation'])) !== null;
+  return false;
 }
 
 // ── Helpers ───────────────────────────────────────────────────
